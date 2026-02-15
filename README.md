@@ -101,3 +101,6 @@ The older tools are still available:
 python dialogs_translator.py --print_neatly --source_lang it --dest_lang en
 python objects_translator.py --source_lang it --dest_lang en
 ```
+
+
+forked from : davide97l/rpgmaker-mv-translator
