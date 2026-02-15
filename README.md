@@ -1,44 +1,44 @@
-# RPG Maker Universal Translator 🕹️
+# RPG Maker Universal Translator
 
-🎮 Aplikasi GUI untuk menerjemahkan game RPG Maker XP, VX, VX Ace, MV, dan MZ secara otomatis.
+A GUI application to automatically translate RPG Maker XP, VX, VX Ace, MV, and MZ games.
 
-👊 Kamu fokus bikin game, biar AI bantu urusan translasi.
+Focus on making your game and let AI handle translation.
 
-| Original language 🇮🇹 | Automatic Translation 🇺🇸 |
-|:----------------------:|:-------------------------:|
-|  ![](images/ita2.jpg)  |     ![](images/en2.jpg)   |
-|  ![](images/ita1.jpg)  |     ![](images/en1.jpg)   |
+| Original language | Automatic Translation |
+|:-----------------:|:---------------------:|
+|  ![](images/ita2.jpg)  |  ![](images/en2.jpg) |
+|  ![](images/ita1.jpg)  |  ![](images/en1.jpg) |
 
-## Fitur Utama ✨
+## Key Features
 
-- Deteksi otomatis versi RPG Maker (XP/VX/VX Ace/MV/MZ)
-- GUI modern dengan alur kerja 8 langkah
-- Drag-and-drop folder game
-- Statistik progres dan panel review teks
-- Translation memory dan glossary
-- Ekspor/Impor JSON, CSV, XLSX, PO
-- Backup otomatis dan rollback
+- Automatic RPG Maker version detection (XP/VX/VX Ace/MV/MZ)
+- Modern GUI with an 8-step workflow
+- Drag-and-drop game folder support
+- Progress statistics and review panel
+- Translation memory and glossary
+- Export/Import JSON, CSV, XLSX, PO
+- Automatic backup and rollback
 
-## Dukungan File 🎮
+## File Support
 
 - MV/MZ: JSON (`data/*.json`)
 - XP/VX/VX Ace: `.rxdata`, `.rvdata`, `.rvdata2`
-- Map files dan CommonEvents terdeteksi otomatis
+- Map files and CommonEvents auto-detected
 
-## Quick Start (GUI) ⚡
+## Quick Start (GUI)
 
 1. Install dependencies:
    ```
    pip install -r requirements.txt
    ```
-2. Jalankan GUI:
+2. Run the GUI:
    ```
    python universal_gui.py
    ```
-   atau double‑click `run_gui.bat`.
-3. Ikuti step 1–8 di sidebar.
+   or double-click `run_gui.bat`.
+3. Follow steps 1–8 in the sidebar.
 
-## Workflow 8 Langkah 🧭
+## 8-Step Workflow
 
 1. Folder Selection
 2. Provider Configuration
@@ -49,7 +49,7 @@
 7. Export / Import
 8. Game Integration
 
-## Provider yang Didukung 🤖
+## Supported Providers
 
 - Ollama (local LLM)
 - OpenRouter
@@ -58,44 +58,44 @@
 - Azure Translator
 - Custom endpoint
 
-## Dokumentasi Ollama (Local LLM) 🦙
+## Ollama (Local LLM) Setup
 
-### 1) Instalasi Ollama
+### 1) Install Ollama
 
-Unduh dan install dari: https://ollama.com/download
+Download and install: https://ollama.com/download
 
-### 2) Jalankan Ollama
+### 2) Run Ollama
 
-Pastikan service berjalan di port default `11434`.
+Make sure the service is running on the default port `11434`.
 
-### 3) Unduh model
+### 3) Pull a model
 
-Contoh:
+Example:
 ```
 ollama pull llama3
 ```
 
-### 4) Konfigurasi di aplikasi
+### 4) Configure in the app
 
-Di Step 2 (Provider Configuration):
+In Step 2 (Provider Configuration):
 
 - Provider: `Ollama`
-- Model: `llama3` (atau model lain yang sudah di‑pull)
+- Model: `llama3` (or any model you have pulled)
 - Endpoint: `http://localhost:11434`
 
-Klik **Apply Provider Settings**, lalu lanjutkan proses di Step 3–8.
+Click **Apply Provider Settings**, then continue with Steps 3–8.
 
-## Catatan Dependency (Opsional) 🧩
+## Dependency Notes (Optional)
 
-- `rubymarshal` diperlukan untuk membaca file XP/VX/VX Ace
-- `openpyxl` untuk ekspor/import XLSX
-- `polib` untuk ekspor/import PO
+- `rubymarshal` is required to read XP/VX/VX Ace files
+- `openpyxl` for XLSX export/import
+- `polib` for PO export/import
 
-Semua sudah termasuk di `requirements.txt`.
+All are included in `requirements.txt`.
 
-## CLI Legacy (Opsional) 🧪
+## Legacy CLI (Optional)
 
-Tool lama masih tersedia:
+The older tools are still available:
 
 ```
 python dialogs_translator.py --print_neatly --source_lang it --dest_lang en

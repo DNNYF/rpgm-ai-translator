@@ -6,10 +6,13 @@ import queue
 import re
 import shutil
 import sqlite3
+import socket
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from fnmatch import fnmatch
 from dataclasses import dataclass, field
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -43,7 +46,13 @@ class ProjectInfo:
 class TranslationMemory:
     def __init__(self, db_path: str):
         self.db_path = db_path
+        self._initialized = False
+
+    def ensure_db(self):
+        if self._initialized:
+            return
         self._init_db()
+        self._initialized = True
 
     def _init_db(self):
         with sqlite3.connect(self.db_path) as conn:
@@ -52,6 +61,7 @@ class TranslationMemory:
             )
 
     def get(self, source: str, src_lang: str, dst_lang: str, context: str):
+        self.ensure_db()
         with sqlite3.connect(self.db_path) as conn:
             row = conn.execute(
                 "select target from translations where source=? and src_lang=? and dst_lang=? and context=?",
@@ -60,6 +70,7 @@ class TranslationMemory:
             return row[0] if row else None
 
     def set(self, source: str, target: str, src_lang: str, dst_lang: str, context: str):
+        self.ensure_db()
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 "insert or replace into translations (source, target, src_lang, dst_lang, context) values (?, ?, ?, ?, ?)",
@@ -295,19 +306,50 @@ class TranslationEngine:
             text = text.replace(placeholder, target)
         return text
 
+    def _is_retryable(self, exc: Exception):
+        if isinstance(exc, socket.timeout):
+            return True
+        if isinstance(exc, urllib.error.HTTPError):
+            return exc.code in {408, 429, 500, 502, 503, 504}
+        if isinstance(exc, urllib.error.URLError):
+            reason = exc.reason
+            if isinstance(reason, socket.timeout):
+                return True
+            if isinstance(reason, str) and "timed out" in reason.lower():
+                return True
+        return False
+
     def translate_text(self, text: str, src_lang: str, dst_lang: str, context: str, options: dict):
         if not text:
             return text, []
-        tm_hit = self.tm.get(text, src_lang, dst_lang, context)
-        if tm_hit:
-            return tm_hit, []
+        use_tm = options.get("use_tm", True)
+        if use_tm:
+            tm_hit = self.tm.get(text, src_lang, dst_lang, context)
+            if tm_hit:
+                return tm_hit, []
         protected, tokens = self.token_protector.protect(text)
         glossed, placeholders = self._apply_glossary(protected, src_lang, dst_lang)
-        translated = self.provider.translate(glossed, src_lang, dst_lang, context, options)
+        auto_reconnect = options.get("auto_reconnect", False)
+        retries = int(options.get("retries", 0))
+        attempts = retries + 1 if auto_reconnect else 1
+        last_exc = None
+        translated = None
+        for attempt in range(attempts):
+            try:
+                translated = self.provider.translate(glossed, src_lang, dst_lang, context, options)
+                break
+            except Exception as exc:
+                if not auto_reconnect or not self._is_retryable(exc):
+                    raise
+                last_exc = exc
+                if attempt < attempts - 1:
+                    time.sleep(min(2**attempt, 5))
+                else:
+                    raise last_exc
         translated = self._restore_glossary(translated, placeholders)
         translated = self.token_protector.restore(translated, tokens)
         errors = validate_formatting(text, translated)
-        if not errors:
+        if use_tm and not errors:
             self.tm.set(text, translated, src_lang, dst_lang, context)
         return translated, errors
 
@@ -457,19 +499,42 @@ def extract_units_from_rvdata(file_path: str):
 
 
 def apply_units_to_json(data, units: list[TranslationUnit]):
+    def parse_tokens(key_path: str):
+        tokens = []
+        for match in re.finditer(r"([^\.\[\]]+)|\[(\d+)\]", key_path):
+            key = match.group(1)
+            index = match.group(2)
+            if key is not None:
+                tokens.append(("key", key))
+            elif index is not None:
+                tokens.append(("index", int(index)))
+        return tokens
+
     def set_value(obj, key_path, value):
-        tokens = re.findall(r"\[(\d+)\]|([^.]+)", key_path)
+        tokens = parse_tokens(key_path)
         current = obj
-        for index, key in tokens[:-1]:
-            if index:
-                current = current[int(index)]
+        try:
+            for token_type, token_value in tokens[:-1]:
+                if token_type == "index":
+                    if not isinstance(current, (list, tuple)) or token_value >= len(current):
+                        return False
+                    current = current[token_value]
+                else:
+                    if not isinstance(current, dict) or token_value not in current:
+                        return False
+                    current = current[token_value]
+            last_type, last_value = tokens[-1]
+            if last_type == "index":
+                if not isinstance(current, (list, tuple)) or last_value >= len(current):
+                    return False
+                current[last_value] = value
             else:
-                current = current[key]
-        last_index, last_key = tokens[-1]
-        if last_index:
-            current[int(last_index)] = value
-        else:
-            current[last_key] = value
+                if not isinstance(current, dict):
+                    return False
+                current[last_value] = value
+            return True
+        except (KeyError, IndexError, TypeError):
+            return False
 
     for unit in units:
         if unit.translated:
@@ -478,25 +543,48 @@ def apply_units_to_json(data, units: list[TranslationUnit]):
 
 
 def apply_units_to_rvdata(data, units: list[TranslationUnit]):
+    def parse_tokens(key_path: str):
+        tokens = []
+        for match in re.finditer(r"([^\.\[\]]+)|\[(\d+)\]", key_path):
+            key = match.group(1)
+            index = match.group(2)
+            if key is not None:
+                tokens.append(("key", key))
+            elif index is not None:
+                tokens.append(("index", int(index)))
+        return tokens
+
     def set_value(obj, key_path, value):
-        tokens = re.findall(r"\[(\d+)\]|([^.]+)", key_path)
+        tokens = parse_tokens(key_path)
         current = obj
-        for index, key in tokens[:-1]:
-            if index:
-                current = current[int(index)]
+        try:
+            for token_type, token_value in tokens[:-1]:
+                if token_type == "index":
+                    if not isinstance(current, (list, tuple)) or token_value >= len(current):
+                        return False
+                    current = current[token_value]
+                else:
+                    if isinstance(current, dict):
+                        if token_value not in current:
+                            return False
+                        current = current[token_value]
+                    else:
+                        if not hasattr(current, token_value):
+                            return False
+                        current = getattr(current, token_value)
+            last_type, last_value = tokens[-1]
+            if last_type == "index":
+                if not isinstance(current, (list, tuple)) or last_value >= len(current):
+                    return False
+                current[last_value] = value
             else:
                 if isinstance(current, dict):
-                    current = current[key]
+                    current[last_value] = value
                 else:
-                    current = getattr(current, key)
-        last_index, last_key = tokens[-1]
-        if last_index:
-            current[int(last_index)] = value
-        else:
-            if isinstance(current, dict):
-                current[last_key] = value
-            else:
-                setattr(current, last_key, value)
+                    setattr(current, last_value, value)
+            return True
+        except (KeyError, IndexError, TypeError, AttributeError):
+            return False
 
     for unit in units:
         if unit.translated:
@@ -504,9 +592,10 @@ def apply_units_to_rvdata(data, units: list[TranslationUnit]):
     return data
 
 
-def backup_file(file_path: str, backup_root: str):
+def backup_file(file_path: str, backup_root: str, timestamp: str | None = None):
     os.makedirs(backup_root, exist_ok=True)
-    timestamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    if not timestamp:
+        timestamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     rel = os.path.relpath(file_path, os.path.dirname(backup_root))
     dest_dir = os.path.join(backup_root, timestamp, os.path.dirname(rel))
     os.makedirs(dest_dir, exist_ok=True)
@@ -603,6 +692,11 @@ class MainWindow(QtWidgets.QMainWindow):
             ("vi", "Vietnamese"),
             ("th", "Thai"),
         ]
+        self.file_tree_updating = False
+        self.table_updating = False
+        self.unit_row_map = {}
+        self.unit_by_id = {}
+        self.file_category_checks = {}
 
         self.step_list = QtWidgets.QListWidget()
         self.step_list.addItems(
@@ -700,10 +794,32 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_step3(self):
         widget = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(widget)
+        category_box = QtWidgets.QGroupBox("Categories")
+        category_layout = QtWidgets.QGridLayout(category_box)
+        categories = [
+            "Actors",
+            "Armors",
+            "Enemies",
+            "Items",
+            "Skills",
+            "Weapons",
+            "States",
+            "Classes",
+            "Maps",
+            "CommonEvents",
+            "System",
+        ]
+        for i, name in enumerate(categories):
+            checkbox = QtWidgets.QCheckBox(name)
+            checkbox.toggled.connect(self._apply_category_filter)
+            self.file_category_checks[name] = checkbox
+            category_layout.addWidget(checkbox, i // 3, i % 3)
         self.file_tree = QtWidgets.QTreeWidget()
         self.file_tree.setHeaderLabels(["Project Files"])
+        self.file_tree.itemChanged.connect(self._on_file_item_changed)
         self.refresh_files_button = QtWidgets.QPushButton("Refresh Files")
         self.refresh_files_button.clicked.connect(self._refresh_files)
+        layout.addWidget(category_box)
         layout.addWidget(self.refresh_files_button)
         layout.addWidget(self.file_tree)
         return widget
@@ -717,11 +833,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.quality_combo.addItems(["fast", "balanced", "high"])
         self.reasoning_combo = QtWidgets.QComboBox()
         self.reasoning_combo.addItems(["no reasoning", "low", "mid", "high"])
+        self.auto_reconnect_check = QtWidgets.QCheckBox()
+        self.auto_reconnect_check.setChecked(True)
+        self.retry_spin = QtWidgets.QSpinBox()
+        self.retry_spin.setRange(0, 10)
+        self.retry_spin.setValue(2)
         self.parallel_spin = QtWidgets.QSpinBox()
         self.parallel_spin.setRange(1, 16)
         self.parallel_spin.setValue(4)
         self.use_tm_check = QtWidgets.QCheckBox()
         self.use_tm_check.setChecked(True)
+        self.reset_tm_button = QtWidgets.QPushButton("Reset Translation Memory")
+        self.reset_tm_button.clicked.connect(self._reset_translation_memory)
         self.max_len_spin = QtWidgets.QSpinBox()
         self.max_len_spin.setRange(10, 120)
         self.max_len_spin.setValue(44)
@@ -729,8 +852,11 @@ class MainWindow(QtWidgets.QMainWindow):
         layout.addRow("Target Language", self.target_lang_input)
         layout.addRow("Quality", self.quality_combo)
         layout.addRow("Reasoning Level", self.reasoning_combo)
+        layout.addRow("Auto Reconnect", self.auto_reconnect_check)
+        layout.addRow("Max Retries", self.retry_spin)
         layout.addRow("Parallel Workers", self.parallel_spin)
         layout.addRow("Use Translation Memory", self.use_tm_check)
+        layout.addRow(self.reset_tm_button)
         layout.addRow("Dialog Max Length", self.max_len_spin)
         return widget
 
@@ -756,10 +882,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.search_input = QtWidgets.QLineEdit()
         self.search_input.setPlaceholderText("Search")
         self.search_input.textChanged.connect(self._filter_units)
+        button_row = QtWidgets.QHBoxLayout()
+        self.retranslate_selected_button = QtWidgets.QPushButton("Re-translate Selected")
+        self.retranslate_errors_button = QtWidgets.QPushButton("Re-translate Errors")
+        self.retranslate_selected_button.clicked.connect(self._retranslate_selected)
+        self.retranslate_errors_button.clicked.connect(self._retranslate_errors)
+        button_row.addWidget(self.retranslate_selected_button)
+        button_row.addWidget(self.retranslate_errors_button)
         self.unit_table = QtWidgets.QTableWidget(0, 5)
         self.unit_table.setHorizontalHeaderLabels(["File", "Key", "Original", "Translated", "Status"])
         self.unit_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.unit_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.unit_table.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.unit_table.itemChanged.connect(self._on_unit_item_changed)
         layout.addWidget(self.search_input)
+        layout.addLayout(button_row)
         layout.addWidget(self.unit_table)
         return widget
 
@@ -831,7 +968,7 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(
                 self,
                 "Project Detected",
-                "Tidak menemukan file data. Pastikan memilih folder game yang berisi data atau www/data.",
+                "No data files found. Make sure you selected the game folder that contains data or www/data.",
             )
 
     def _update_provider_fields(self, provider_name: str):
@@ -839,7 +976,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.model_input.setEnabled(provider_name in {"Ollama", "OpenRouter"})
         self.endpoint_input.setEnabled(provider_name in {"Ollama", "DeepL", "Google", "Azure", "Custom"})
         self.region_input.setEnabled(provider_name == "Azure")
-        self.api_key_input.setPlaceholderText("" if provider_name != "Ollama" else "Tidak diperlukan untuk Ollama")
+        self.api_key_input.setPlaceholderText("" if provider_name != "Ollama" else "Not required for Ollama")
         if provider_name == "Ollama":
             self.endpoint_input.setPlaceholderText("http://localhost:11434")
             self.model_input.setPlaceholderText("llama3")
@@ -861,7 +998,7 @@ class MainWindow(QtWidgets.QMainWindow):
         endpoint = self.endpoint_input.text().strip()
         region = self.region_input.text().strip()
         if name in {"OpenRouter", "DeepL", "Google", "Azure"} and not api_key:
-            QtWidgets.QMessageBox.warning(self, "Provider Settings", "API key belum diisi")
+            QtWidgets.QMessageBox.warning(self, "Provider Settings", "API key is required")
             return
         if name == "Ollama" and not endpoint:
             endpoint = "http://localhost:11434"
@@ -879,11 +1016,27 @@ class MainWindow(QtWidgets.QMainWindow):
             self.provider = AzureProvider(api_key, region, endpoint or "https://api.cognitive.microsofttranslator.com")
         else:
             if not endpoint:
-                QtWidgets.QMessageBox.warning(self, "Provider Settings", "Endpoint belum diisi")
+                QtWidgets.QMessageBox.warning(self, "Provider Settings", "Endpoint is required")
                 return
             self.provider = CustomProvider(endpoint, api_key if api_key else None)
         self.engine = TranslationEngine(self.provider, self.tm, self.glossary)
         self._test_provider_connection()
+
+    def _reset_translation_memory(self):
+        if self.worker and self.worker.isRunning():
+            QtWidgets.QMessageBox.warning(self, "Reset Translation Memory", "Stop translation before resetting memory")
+            return
+        db_path = self.tm.db_path
+        try:
+            if os.path.exists(db_path):
+                os.remove(db_path)
+            self.tm = TranslationMemory(db_path)
+            if self.engine:
+                self.engine.tm = self.tm
+            self.status_bar.showMessage("Translation memory reset")
+            QtWidgets.QMessageBox.information(self, "Reset Translation Memory", "Translation memory has been reset")
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Reset Translation Memory", f"Failed to reset memory: {exc}")
 
     def _test_provider_connection(self):
         if not self.engine:
@@ -896,7 +1049,9 @@ class MainWindow(QtWidgets.QMainWindow):
             dst = "id"
         sample = "Connection test"
         reasoning_level = self.reasoning_combo.currentText() if hasattr(self, "reasoning_combo") else "no reasoning"
-        options = {"timeout": 20, "reasoning_level": reasoning_level}
+        auto_reconnect = self.auto_reconnect_check.isChecked() if hasattr(self, "auto_reconnect_check") else False
+        retries = self.retry_spin.value() if hasattr(self, "retry_spin") else 0
+        options = {"timeout": 20, "reasoning_level": reasoning_level, "auto_reconnect": auto_reconnect, "retries": retries, "use_tm": False}
         try:
             translated, errors = self.engine.translate_text(sample, src, dst, "provider_test", options)
             if not translated:
@@ -905,27 +1060,97 @@ class MainWindow(QtWidgets.QMainWindow):
             if errors:
                 message += f"\nWarning: {', '.join(errors)}"
             QtWidgets.QMessageBox.information(self, "Provider Test", message)
-            self.status_bar.showMessage("Provider terhubung")
+            self.status_bar.showMessage("Provider connected")
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "Provider Test", f"Failed: {exc}")
-            self.status_bar.showMessage("Provider gagal terhubung")
+            self.status_bar.showMessage("Provider connection failed")
 
     def _refresh_files(self):
         self.file_tree.clear()
         if not self.current_project:
-            self.status_bar.showMessage("Belum ada project dipilih")
+            self.status_bar.showMessage("No project selected")
             return
+        self.file_tree_updating = True
         root_item = QtWidgets.QTreeWidgetItem([os.path.basename(self.current_project.root_path)])
-        root_item.setCheckState(0, QtCore.Qt.Checked)
+        root_item.setCheckState(0, QtCore.Qt.Unchecked)
         if not self.current_project.files:
-            self.status_bar.showMessage("Tidak ada file data terdeteksi")
+            self.status_bar.showMessage("No data files detected")
         for file_path in self.current_project.files:
             child = QtWidgets.QTreeWidgetItem([os.path.basename(file_path)])
             child.setData(0, QtCore.Qt.UserRole, file_path)
-            child.setCheckState(0, QtCore.Qt.Checked)
+            child.setCheckState(0, QtCore.Qt.Unchecked)
             root_item.addChild(child)
         self.file_tree.addTopLevelItem(root_item)
         self.file_tree.expandAll()
+        self.file_tree_updating = False
+        self._load_units_preview()
+
+    def _on_file_item_changed(self, item, column):
+        if self.file_tree_updating:
+            return
+        if item.data(0, QtCore.Qt.UserRole) is None:
+            self.file_tree_updating = True
+            for i in range(item.childCount()):
+                child = item.child(i)
+                child.setCheckState(0, item.checkState(0))
+            self.file_tree_updating = False
+        self._load_units_preview()
+
+    def _load_units_preview(self):
+        if not self.current_project:
+            return
+        units = self._collect_units()
+        self._render_units(units)
+        self.status_bar.showMessage(f"Loaded {len(units)} strings")
+
+    def _category_patterns(self, category: str):
+        if not self.current_project or self.current_project.version not in {"MV", "MZ", "MV/MZ"}:
+            return []
+        mapping = {
+            "Actors": ["Actors.json"],
+            "Armors": ["Armors.json"],
+            "Enemies": ["Enemies.json"],
+            "Items": ["Items.json"],
+            "Skills": ["Skills.json"],
+            "Weapons": ["Weapons.json"],
+            "States": ["States.json"],
+            "Classes": ["Classes.json"],
+            "Maps": ["MapInfos.json", "Map*.json"],
+            "CommonEvents": ["CommonEvents.json"],
+            "System": ["System.json"],
+        }
+        return mapping.get(category, [])
+
+    def _apply_category_filter(self):
+        if not self.current_project:
+            return
+        checkbox = self.sender()
+        category = None
+        for name, cb in self.file_category_checks.items():
+            if cb is checkbox:
+                category = name
+                break
+        if not category:
+            return
+        patterns = self._category_patterns(category)
+        if not patterns:
+            return
+        for file_path in self.current_project.files:
+            filename = os.path.basename(file_path)
+            if any(fnmatch(filename, pattern) for pattern in patterns):
+                self._set_file_checked(file_path, checkbox.isChecked())
+        self._load_units_preview()
+
+    def _set_file_checked(self, file_path: str, checked: bool):
+        self.file_tree_updating = True
+        for i in range(self.file_tree.topLevelItemCount()):
+            root = self.file_tree.topLevelItem(i)
+            for j in range(root.childCount()):
+                item = root.child(j)
+                if item.data(0, QtCore.Qt.UserRole) == file_path:
+                    state = QtCore.Qt.Checked if checked else QtCore.Qt.Unchecked
+                    item.setCheckState(0, state)
+        self.file_tree_updating = False
 
     def _selected_files(self):
         files = []
@@ -948,7 +1173,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     file_units, _ = extract_units_from_json(file_path)
                     units.extend(file_units)
                 except Exception as exc:
-                    QtWidgets.QMessageBox.warning(self, "Parser Error", f"Gagal membaca {file_path}\n{exc}")
+                    QtWidgets.QMessageBox.warning(self, "Parser Error", f"Failed to read {file_path}\n{exc}")
             elif file_path.endswith((".rxdata", ".rvdata", ".rvdata2")):
                 if not rubymarshal:
                     QtWidgets.QMessageBox.warning(self, "Parser Error", "rubymarshal is not installed")
@@ -957,29 +1182,40 @@ class MainWindow(QtWidgets.QMainWindow):
                     file_units, _ = extract_units_from_rvdata(file_path)
                     units.extend(file_units)
                 except Exception as exc:
-                    QtWidgets.QMessageBox.warning(self, "Parser Error", f"Gagal membaca {file_path}\n{exc}")
+                    QtWidgets.QMessageBox.warning(self, "Parser Error", f"Failed to read {file_path}\n{exc}")
         self.current_project.units = units
         return units
 
     def _start_translation(self):
         if not self.current_project:
-            QtWidgets.QMessageBox.warning(self, "Start Translation", "Pilih folder game terlebih dahulu")
+            QtWidgets.QMessageBox.warning(self, "Start Translation", "Please select a game folder first")
             return
         if not self.engine:
-            QtWidgets.QMessageBox.warning(self, "Start Translation", "Provider belum dikonfigurasi")
+            QtWidgets.QMessageBox.warning(self, "Start Translation", "Provider is not configured")
             return
         units = self._collect_units()
         if not units:
             QtWidgets.QMessageBox.warning(
                 self,
                 "Start Translation",
-                "Tidak ada teks ditemukan. Pastikan file dipilih di Step 3 dan folder data terdeteksi.",
+                "No text found. Make sure files are selected in Step 3 and data folder is detected.",
             )
             return
         src = self.source_lang_input.currentData()
         dst = self.target_lang_input.currentData()
         reasoning_level = self.reasoning_combo.currentText()
-        options = {"timeout": 120, "reasoning_level": reasoning_level}
+        auto_reconnect = self.auto_reconnect_check.isChecked()
+        retries = self.retry_spin.value()
+        use_tm = self.use_tm_check.isChecked()
+        if use_tm:
+            self.tm.ensure_db()
+        options = {
+            "timeout": 120,
+            "reasoning_level": reasoning_level,
+            "auto_reconnect": auto_reconnect,
+            "retries": retries,
+            "use_tm": use_tm,
+        }
         self.worker = TranslationWorker(self.engine, units, src, dst, options)
         self.worker.progress_changed.connect(self._update_progress)
         self.worker.unit_updated.connect(self._update_unit)
@@ -988,7 +1224,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress_bar.setMaximum(len(units))
         self.progress_bar.setValue(0)
         self.progress_label.setText("Running")
-        self.status_bar.showMessage(f"Menerjemahkan {len(units)} teks")
+        self.status_bar.showMessage(f"Translating {len(units)} strings")
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
         self.worker.start()
@@ -997,11 +1233,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.worker:
             self.worker.stop()
             self.progress_label.setText("Stopping...")
-            self.status_bar.showMessage("Menghentikan proses")
+            self.status_bar.showMessage("Stopping process")
 
     def _translation_finished(self):
         self.progress_label.setText("Completed")
-        self.status_bar.showMessage("Selesai")
+        self.status_bar.showMessage("Completed")
         self.start_button.setEnabled(True)
         self.stop_button.setEnabled(False)
         self._render_units(self.current_project.units if self.current_project else [])
@@ -1014,18 +1250,148 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress_bar.setValue(current)
 
     def _update_unit(self, unit: TranslationUnit):
-        self._render_units(self.current_project.units if self.current_project else [])
+        if not self.current_project:
+            return
+        self.unit_by_id[unit.unit_id] = unit
+        row = self.unit_row_map.get(unit.unit_id)
+        self.table_updating = True
+        if row is None:
+            row = self.unit_table.rowCount()
+            self.unit_table.insertRow(row)
+            self.unit_row_map[unit.unit_id] = row
+        self._set_row_data(row, unit)
+        self.table_updating = False
 
     def _render_units(self, units: list[TranslationUnit]):
+        self.table_updating = True
         self.unit_table.setRowCount(0)
+        self.unit_row_map = {}
+        self.unit_by_id = {u.unit_id: u for u in units}
         for unit in units:
             row = self.unit_table.rowCount()
             self.unit_table.insertRow(row)
-            self.unit_table.setItem(row, 0, QtWidgets.QTableWidgetItem(os.path.basename(unit.file_path)))
-            self.unit_table.setItem(row, 1, QtWidgets.QTableWidgetItem(unit.key_path))
-            self.unit_table.setItem(row, 2, QtWidgets.QTableWidgetItem(unit.original))
-            self.unit_table.setItem(row, 3, QtWidgets.QTableWidgetItem(unit.translated))
-            self.unit_table.setItem(row, 4, QtWidgets.QTableWidgetItem(unit.status))
+            self.unit_row_map[unit.unit_id] = row
+            self._set_row_data(row, unit)
+        self.table_updating = False
+
+    def _set_row_data(self, row: int, unit: TranslationUnit):
+        file_item = QtWidgets.QTableWidgetItem(os.path.basename(unit.file_path))
+        file_item.setData(QtCore.Qt.UserRole, unit.unit_id)
+        key_item = QtWidgets.QTableWidgetItem(unit.key_path)
+        original_item = QtWidgets.QTableWidgetItem(unit.original)
+        translated_item = QtWidgets.QTableWidgetItem(unit.translated)
+        translated_item.setData(QtCore.Qt.UserRole, unit.unit_id)
+        status_item = QtWidgets.QTableWidgetItem(unit.status)
+        for item in [file_item, key_item, original_item, status_item]:
+            item.setFlags(item.flags() & ~QtCore.Qt.ItemIsEditable)
+        self.unit_table.setItem(row, 0, file_item)
+        self.unit_table.setItem(row, 1, key_item)
+        self.unit_table.setItem(row, 2, original_item)
+        self.unit_table.setItem(row, 3, translated_item)
+        self.unit_table.setItem(row, 4, status_item)
+        self._apply_row_style(row, unit.status)
+
+    def _apply_row_style(self, row: int, status: str):
+        for col in range(self.unit_table.columnCount()):
+            item = self.unit_table.item(row, col)
+            if not item:
+                continue
+            if status == "error":
+                item.setBackground(QtGui.QBrush(QtGui.QColor(120, 30, 30)))
+                item.setForeground(QtGui.QBrush(QtGui.QColor(255, 255, 255)))
+            else:
+                item.setBackground(QtGui.QBrush())
+                item.setForeground(QtGui.QBrush())
+
+    def _on_unit_item_changed(self, item: QtWidgets.QTableWidgetItem):
+        if self.table_updating:
+            return
+        if item.column() != 3:
+            return
+        row = item.row()
+        id_item = self.unit_table.item(row, 0)
+        if not id_item:
+            return
+        unit_id = id_item.data(QtCore.Qt.UserRole)
+        unit = self.unit_by_id.get(unit_id)
+        if not unit:
+            return
+        unit.translated = item.text()
+        unit.status = "edited"
+        self.table_updating = True
+        status_item = self.unit_table.item(row, 4)
+        if status_item:
+            status_item.setText(unit.status)
+        self._apply_row_style(row, unit.status)
+        self.table_updating = False
+
+    def _retranslate_selected(self):
+        if not self.current_project:
+            return
+        selected = []
+        for index in self.unit_table.selectionModel().selectedRows():
+            row = index.row()
+            item = self.unit_table.item(row, 0)
+            if not item:
+                continue
+            unit_id = item.data(QtCore.Qt.UserRole)
+            unit = self.unit_by_id.get(unit_id)
+            if unit:
+                selected.append(unit)
+        self._retranslate_units(selected)
+
+    def _retranslate_errors(self):
+        if not self.current_project:
+            return
+        errors = [u for u in self.current_project.units if u.status == "error"]
+        self._retranslate_units(errors)
+
+    def _retranslate_units(self, units: list[TranslationUnit]):
+        if not units:
+            return
+        if not self.engine:
+            QtWidgets.QMessageBox.warning(self, "Re-translate", "Provider is not configured")
+            return
+        if self.worker and self.worker.isRunning():
+            QtWidgets.QMessageBox.warning(self, "Re-translate", "Translation is already running")
+            return
+        src = self.source_lang_input.currentData()
+        dst = self.target_lang_input.currentData()
+        reasoning_level = self.reasoning_combo.currentText()
+        auto_reconnect = self.auto_reconnect_check.isChecked()
+        retries = self.retry_spin.value()
+        use_tm = self.use_tm_check.isChecked()
+        if use_tm:
+            self.tm.ensure_db()
+        options = {
+            "timeout": 120,
+            "reasoning_level": reasoning_level,
+            "auto_reconnect": auto_reconnect,
+            "retries": retries,
+            "use_tm": use_tm,
+        }
+        for unit in units:
+            unit.status = "pending"
+            row = self.unit_row_map.get(unit.unit_id)
+            if row is not None:
+                self.table_updating = True
+                status_item = self.unit_table.item(row, 4)
+                if status_item:
+                    status_item.setText(unit.status)
+                self._apply_row_style(row, unit.status)
+                self.table_updating = False
+        self.worker = TranslationWorker(self.engine, units, src, dst, options)
+        self.worker.progress_changed.connect(self._update_progress)
+        self.worker.unit_updated.connect(self._update_unit)
+        self.worker.finished.connect(self._translation_finished)
+        self.worker.error.connect(self._translation_error)
+        self.progress_bar.setMaximum(len(units))
+        self.progress_bar.setValue(0)
+        self.progress_label.setText("Retranslating")
+        self.status_bar.showMessage(f"Retranslating {len(units)} strings")
+        self.start_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+        self.worker.start()
 
     def _filter_units(self, text: str):
         if not self.current_project:
@@ -1138,24 +1504,31 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.current_project:
             return
         backup_root = os.path.join(self.current_project.root_path, "translation_backups")
+        timestamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        errors = []
         file_map = {}
         for unit in self.current_project.units:
             file_map.setdefault(unit.file_path, []).append(unit)
         for file_path, units in file_map.items():
-            backup_file(file_path, backup_root)
-            if file_path.endswith(".json"):
-                with open(file_path, "r", encoding="utf-8-sig") as f:
-                    data = json.load(f)
-                data = apply_units_to_json(data, units)
-                with open(file_path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
-            elif file_path.endswith((".rxdata", ".rvdata", ".rvdata2")) and rubymarshal:
-                with open(file_path, "rb") as f:
-                    data = rubymarshal.loads(f.read())
-                data = apply_units_to_rvdata(data, units)
-                with open(file_path, "wb") as f:
-                    f.write(rubymarshal.dumps(data))
+            backup_file(file_path, backup_root, timestamp)
+            try:
+                if file_path.endswith(".json"):
+                    with open(file_path, "r", encoding="utf-8-sig") as f:
+                        data = json.load(f)
+                    data = apply_units_to_json(data, units)
+                    with open(file_path, "w", encoding="utf-8") as f:
+                        json.dump(data, f, ensure_ascii=False, indent=2)
+                elif file_path.endswith((".rxdata", ".rvdata", ".rvdata2")) and rubymarshal:
+                    with open(file_path, "rb") as f:
+                        data = rubymarshal.loads(f.read())
+                    data = apply_units_to_rvdata(data, units)
+                    with open(file_path, "wb") as f:
+                        f.write(rubymarshal.dumps(data))
+            except Exception as exc:
+                errors.append(f"{os.path.basename(file_path)}: {exc}")
         self._load_backups()
+        if errors:
+            QtWidgets.QMessageBox.warning(self, "Apply Translations", "\n".join(errors[:10]))
 
     def _load_backups(self):
         self.rollback_list.clear()
